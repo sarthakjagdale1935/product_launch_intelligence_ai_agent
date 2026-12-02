@@ -3,7 +3,7 @@ import time
 import streamlit as st
 from google import genai
 from google.genai import types
-from google.genai.errors import ClientError
+from google.genai.errors import APIError
 
 st.set_page_config(
     page_title="MarketPulse AI | Launch Intelligence",
@@ -45,7 +45,7 @@ with st.sidebar:
         "Model",
         options=FREE_TIER_MODELS,
         index=0,
-        help="gemini-3.5-flash-lite and gemini-3.1-flash-lite offer the most reliable Free Tier quotas.",
+        help="Automatically fails over to backup models if the selected model experiences 503 high demand or 429 quota limits.",
     )
     st.divider()
     st.caption(
@@ -93,69 +93,95 @@ AGENTS = {
 }
 
 
-def run_grounded_agent(
-    api_key: str, model: str, system_instruction: str, prompt: str
+def generate_with_resilience(
+    api_key: str,
+    preferred_model: str,
+    prompt: str,
+    system_instruction: str | None = None,
+    use_search: bool = True,
 ) -> tuple[str, list[str]]:
-    """Executes a Gemini agent with Google Search grounding and automatic 429 fallback."""
+    """Calls Gemini with automatic retry on 503 overload and failover across models."""
     clean_key = api_key.strip().strip('"').strip("'")
     client = genai.Client(
         api_key=clean_key,
         http_options=types.HttpOptions(api_version="v1beta"),
     )
 
-    candidate_models = [model] + [
-        m for m in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] if m != model
+    candidate_models = [preferred_model] + [
+        m for m in FREE_TIER_MODELS if m != preferred_model
     ]
 
     response = None
-    last_error = None
+    used_model = preferred_model
+    fell_back_ungrounded = False
 
-    # 1. Try grounded generation across candidate free-tier models
+    def _call_model(target_model: str, grounded: bool):
+        config_kwargs = {"temperature": 0.3}
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
+        if grounded:
+            config_kwargs["tools"] = [{"google_search": {}}]
+        return client.models.generate_content(
+            model=target_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
+
+    # 1. Try primary mode (grounded if requested) across candidate models
     for candidate_model in candidate_models:
-        try:
-            response = client.models.generate_content(
-                model=candidate_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    tools=[{"google_search": {}}],
-                    temperature=0.3,
-                ),
-            )
-            if candidate_model != model:
-                st.info(
-                    f"`{model}` hit a Free Tier quota limit; automatically switched to `{candidate_model}`."
-                )
+        max_attempts = 2 if candidate_model == preferred_model else 1
+        for attempt in range(max_attempts):
+            try:
+                response = _call_model(candidate_model, grounded=use_search)
+                used_model = candidate_model
+                break
+            except APIError as e:
+                code = getattr(e, "code", None)
+                message = getattr(e, "message", str(e))
+                if code == 503:
+                    # Temporary high demand: retry once on preferred model, then fail over
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                if code == 429:
+                    # Quota limit on this model: move immediately to next candidate
+                    time.sleep(1.0)
+                    break
+                st.error(f"Gemini API Error ({code}): {message}")
+                st.stop()
+        if response is not None:
             break
-        except ClientError as e:
-            last_error = e
-            if e.code == 429:
-                time.sleep(1.5)
-                continue
-            st.error(f"Gemini API Error ({e.code}): {e.message}")
-            st.stop()
 
-    # 2. Fallback to ungrounded generation if Google Search grounding quota is exhausted
+    # 2. If grounded search failed across all models due to 503/429, fall back to ungrounded
+    if response is None and use_search:
+        for fallback_model in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]:
+            try:
+                response = _call_model(fallback_model, grounded=False)
+                used_model = fallback_model
+                fell_back_ungrounded = True
+                break
+            except APIError as e:
+                code = getattr(e, "code", None)
+                if code in (429, 503):
+                    time.sleep(2.0)
+                    continue
+                st.error(f"Gemini API Error ({code}): {getattr(e, 'message', str(e))}")
+                st.stop()
+
     if response is None:
-        try:
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.3,
-                ),
-            )
-            st.warning(
-                "Google Search Grounding quota is temporarily exhausted on this Free Tier key. "
-                "Generated report using Gemini's built-in knowledge."
-            )
-        except ClientError as e:
-            st.error(
-                f"All Free Tier quotas are currently exhausted ({e.code}). "
-                "Check your limits at https://ai.dev/rate-limit or wait ~60 seconds before retrying."
-            )
-            st.stop()
+        st.error(
+            "Google's Gemini servers are currently experiencing temporary high demand (503/429) across all fallback models. "
+            "Wait 15–30 seconds and click the button again."
+        )
+        st.stop()
+
+    if used_model != preferred_model:
+        st.info(
+            f"`{preferred_model}` was temporarily busy or rate-limited; automatically completed using `{used_model}`."
+        )
+    if fell_back_ungrounded:
+        st.warning(
+            "Live Google Search Grounding was temporarily unavailable; generated report using Gemini's built-in knowledge."
+        )
 
     sources = []
     candidate = response.candidates[0] if response.candidates else None
@@ -226,11 +252,12 @@ with tab1:
     st.subheader(f"GTM & Launch Teardown: {company}")
     if st.button("Run Launch Analyst", key="btn_analyst", type="primary"):
         with st.spinner("Researching recent launches, positioning, and pricing..."):
-            report, sources = run_grounded_agent(
+            report, sources = generate_with_resilience(
                 gemini_api_key,
                 model_id,
-                AGENTS["analyst"]["role"],
                 f"Perform a comprehensive product launch intelligence analysis for {query_context}",
+                system_instruction=AGENTS["analyst"]["role"],
+                use_search=True,
             )
             st.session_state.reports["analyst"] = (report, sources)
 
@@ -243,11 +270,12 @@ with tab2:
     st.subheader(f"Voice of Customer & Sentiment: {company}")
     if st.button("Run Sentiment Specialist", key="btn_sentiment", type="primary"):
         with st.spinner("Scanning reviews, forums, and developer chatter..."):
-            report, sources = run_grounded_agent(
+            report, sources = generate_with_resilience(
                 gemini_api_key,
                 model_id,
-                AGENTS["sentiment"]["role"],
                 f"Analyze public market sentiment and user feedback for {query_context}",
+                system_instruction=AGENTS["sentiment"]["role"],
+                use_search=True,
             )
             st.session_state.reports["sentiment"] = (report, sources)
 
@@ -260,11 +288,12 @@ with tab3:
     st.subheader(f"Adoption & Traction Signals: {company}")
     if st.button("Run Metrics Specialist", key="btn_metrics", type="primary"):
         with st.spinner("Gathering adoption KPIs, release velocity, and traction signals..."):
-            report, sources = run_grounded_agent(
+            report, sources = generate_with_resilience(
                 gemini_api_key,
                 model_id,
-                AGENTS["metrics"]["role"],
                 f"Research launch traction metrics, adoption numbers, and growth signals for {query_context}",
+                system_instruction=AGENTS["metrics"]["role"],
+                use_search=True,
             )
             st.session_state.reports["metrics"] = (report, sources)
 
@@ -284,11 +313,12 @@ with tab4:
         for key in ["analyst", "sentiment", "metrics"]:
             if key not in st.session_state.reports:
                 with st.spinner(f"Running {AGENTS[key]['name']}..."):
-                    rep, src = run_grounded_agent(
+                    rep, src = generate_with_resilience(
                         gemini_api_key,
                         model_id,
-                        AGENTS[key]["role"],
                         f"Provide your specialized intelligence report for {query_context}",
+                        system_instruction=AGENTS[key]["role"],
+                        use_search=True,
                     )
                     st.session_state.reports[key] = (rep, src)
 
@@ -297,23 +327,17 @@ with tab4:
                 f"### {AGENTS[k]['name']}\n{st.session_state.reports[k][0]}"
                 for k in ["analyst", "sentiment", "metrics"]
             )
-            clean_key = gemini_api_key.strip().strip('"').strip("'")
-            client = genai.Client(
-                api_key=clean_key,
-                http_options=types.HttpOptions(api_version="v1beta"),
-            )
-            synthesis_model = (
-                "gemini-3.5-flash-lite" if model_id == "gemini-3.8-flash" else model_id
-            )
-            synthesis = client.models.generate_content(
-                model=synthesis_model,
-                contents=(
+            synthesis_text, _ = generate_with_resilience(
+                gemini_api_key,
+                model_id,
+                (
                     f"Create a concise Executive Competitive Battlecard for {company} based on these three "
                     f"intelligence reports:\n\n{combined_notes}\n\n"
                     "Include: **Executive Summary**, **SWOT Matrix**, **How to Win Against Them**, and **90-Day Action Plan**."
                 ),
+                use_search=False,
             )
-            st.session_state.reports["synthesis"] = synthesis.text
+            st.session_state.reports["synthesis"] = synthesis_text
 
     if "synthesis" in st.session_state.reports:
         st.markdown(st.session_state.reports["synthesis"])
