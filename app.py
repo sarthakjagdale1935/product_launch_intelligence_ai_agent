@@ -207,7 +207,7 @@ def render_sources(sources: list[str]) -> None:
 
 
 # --- Main UI ---
-st.title("🚀 MarketPulse AI: Multi-Agent Launch Intelligence")
+st.title(" MarketPulse AI: Multi-Agent Launch Intelligence")
 st.markdown(
     "*Real-time competitor launch teardowns, sentiment analysis, and traction tracking*"
 )
