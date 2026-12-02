@@ -2,6 +2,8 @@
 
 A multi-agent competitor intelligence web app built with **Streamlit** and **Google Gemini** (`google-genai`) with live **Google Search Grounding**.
 
+live link - https://appuctlaunchintelligenceaiagent-jqwafehzvaak3kkrrk62al.streamlit.app/
+
 ## Specialist Agents
 1. **Product Launch Analyst:** Tracks recent launches, positioning, and pricing shifts.
 2. **Market Sentiment Specialist:** Analyzes developer discussions, reviews, and user friction points.
