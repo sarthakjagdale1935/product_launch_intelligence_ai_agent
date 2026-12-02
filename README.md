@@ -1,4 +1,4 @@
-# 🚀 MarketPulse AI — Multi-Agent Launch Intelligence
+# MarketPulse AI — Multi-Agent Launch Intelligence
 
 A multi-agent competitor intelligence web app built with **Streamlit** and **Google Gemini** (`google-genai`) with live **Google Search Grounding**.
 
