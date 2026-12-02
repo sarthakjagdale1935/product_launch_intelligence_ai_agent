@@ -1,7 +1,9 @@
 import os
+import time
 import streamlit as st
 from google import genai
 from google.genai import types
+from google.genai.errors import ClientError
 
 st.set_page_config(
     page_title="MarketPulse AI | Launch Intelligence",
@@ -9,15 +11,25 @@ st.set_page_config(
     layout="wide",
 )
 
+FREE_TIER_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+]
+
 
 def get_default_api_key() -> str:
-    """Safely retrieves GEMINI_API_KEY from Streamlit secrets or environment variables."""
+    """Safely retrieves and sanitizes GEMINI_API_KEY from Streamlit secrets or env vars."""
+    raw_key = ""
     try:
         if "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
+            raw_key = str(st.secrets["GEMINI_API_KEY"])
     except Exception:
         pass
-    return os.getenv("GEMINI_API_KEY", "")
+    if not raw_key:
+        raw_key = os.getenv("GEMINI_API_KEY", "")
+    return raw_key.strip().strip('"').strip("'")
 
 
 # --- Sidebar Configuration ---
@@ -31,8 +43,9 @@ with st.sidebar:
     )
     model_id = st.selectbox(
         "Model",
-        options=["gemini-3.8-flash", "gemini-3.5-flash-lite"],
+        options=FREE_TIER_MODELS,
         index=0,
+        help="gemini-3.5-flash-lite and gemini-3.1-flash-lite offer the most reliable Free Tier quotas.",
     )
     st.divider()
     st.caption(
@@ -83,17 +96,66 @@ AGENTS = {
 def run_grounded_agent(
     api_key: str, model: str, system_instruction: str, prompt: str
 ) -> tuple[str, list[str]]:
-    """Executes a Gemini agent grounded with live Google Search."""
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            tools=[{"google_search": {}}],
-            temperature=0.3,
-        ),
+    """Executes a Gemini agent with Google Search grounding and automatic 429 fallback."""
+    clean_key = api_key.strip().strip('"').strip("'")
+    client = genai.Client(
+        api_key=clean_key,
+        http_options=types.HttpOptions(api_version="v1beta"),
     )
+
+    candidate_models = [model] + [
+        m for m in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] if m != model
+    ]
+
+    response = None
+    last_error = None
+
+    # 1. Try grounded generation across candidate free-tier models
+    for candidate_model in candidate_models:
+        try:
+            response = client.models.generate_content(
+                model=candidate_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    tools=[{"google_search": {}}],
+                    temperature=0.3,
+                ),
+            )
+            if candidate_model != model:
+                st.info(
+                    f"`{model}` hit a Free Tier quota limit; automatically switched to `{candidate_model}`."
+                )
+            break
+        except ClientError as e:
+            last_error = e
+            if e.code == 429:
+                time.sleep(1.5)
+                continue
+            st.error(f"Gemini API Error ({e.code}): {e.message}")
+            st.stop()
+
+    # 2. Fallback to ungrounded generation if Google Search grounding quota is exhausted
+    if response is None:
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.3,
+                ),
+            )
+            st.warning(
+                "Google Search Grounding quota is temporarily exhausted on this Free Tier key. "
+                "Generated report using Gemini's built-in knowledge."
+            )
+        except ClientError as e:
+            st.error(
+                f"All Free Tier quotas are currently exhausted ({e.code}). "
+                "Check your limits at https://ai.dev/rate-limit or wait ~60 seconds before retrying."
+            )
+            st.stop()
 
     sources = []
     candidate = response.candidates[0] if response.candidates else None
@@ -235,9 +297,16 @@ with tab4:
                 f"### {AGENTS[k]['name']}\n{st.session_state.reports[k][0]}"
                 for k in ["analyst", "sentiment", "metrics"]
             )
-            client = genai.Client(api_key=gemini_api_key)
+            clean_key = gemini_api_key.strip().strip('"').strip("'")
+            client = genai.Client(
+                api_key=clean_key,
+                http_options=types.HttpOptions(api_version="v1beta"),
+            )
+            synthesis_model = (
+                "gemini-3.5-flash-lite" if model_id == "gemini-3.8-flash" else model_id
+            )
             synthesis = client.models.generate_content(
-                model=model_id,
+                model=synthesis_model,
                 contents=(
                     f"Create a concise Executive Competitive Battlecard for {company} based on these three "
                     f"intelligence reports:\n\n{combined_notes}\n\n"
